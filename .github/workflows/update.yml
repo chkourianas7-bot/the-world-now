@@ -1,0 +1,141 @@
+# Fetch every source on GitHub's servers and publish the site + feed.json to GitHub Pages.
+# Runs on GitHub's schedule, on every push to main, and on demand (Actions -> Run workflow).
+# GitHub's own schedule can be late or skipped; an external timer (e.g. cron-job.org) can call the
+# workflow_dispatch API every 5 minutes as a backup, if you want one.
+
+name: Update news & deploy
+
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  issues: write # the "Feeds down" issue
+
+# A newer run replaces an older one that is still going, so a stuck deploy can't block updates.
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Fetch feeds
+        env:
+          SITE_URL_OVERRIDE: ${{ vars.SITE_URL }}
+        run: |
+          mkdir -p _site
+          # Public site base URL, used to carry the previous deploy's headlines forward.
+          # Set a repository variable SITE_URL (Settings -> Secrets and variables -> Actions -> Variables)
+          # to override it, e.g. https://news.example.com
+          if [ -n "$SITE_URL_OVERRIDE" ]; then
+            SITE="${SITE_URL_OVERRIDE%/}"
+          elif [ "$GITHUB_REPOSITORY" = "${GITHUB_REPOSITORY_OWNER}/${GITHUB_REPOSITORY_OWNER}.github.io" ]; then
+            SITE="https://${GITHUB_REPOSITORY_OWNER}.github.io"
+          else
+            SITE="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          fi
+          echo "Site: $SITE"
+
+          # -carry keeps the previous build's headlines until they're 48 h old: most feeds only list their
+          # latest ~15 stories, so without it the second day would be nearly empty.
+          go build -o fetch ./fetcher
+          # feed.json keeps 48 hours. The page shows feed-start.json (the last 6 hours) first, loads
+          # feed-24h.json behind it, then only feed-new.json (the last ~75 minutes) on refresh.
+          # breaking.json feeds the app's background alerts.
+          ./fetch -sources sources.json -out _site/feed.json -carry "$SITE/feed.json" \
+            -out24 _site/feed-24h.json -outstart _site/feed-start.json -outnew _site/feed-new.json \
+            -breaking _site/breaking.json -breakingprev "$SITE/breaking.json"
+          # Google News per-country searches for the page's "Near me" view (each country every 30 min).
+          # If this fails, the page shows Near me from feed.json alone.
+          ./fetch -sources sources-near.json -out _site/near.json -outstart _site/near-start.json -outnew _site/near-new.json -carry "$SITE/near.json" || echo "near.json skipped"
+          # Arabic headlines for the page's العربية / Both setting.
+          ./fetch -sources sources-ar.json -out _site/ar.json -outnew _site/ar-new.json -carry "$SITE/ar.json" || echo "ar.json skipped"
+          # Market moves next to business headlines (Yahoo Finance's public chart data). If it fails, keep the last ones.
+          ./fetch -markets _site/markets.json || curl -sSf --max-time 20 "$SITE/markets.json" -o _site/markets.json || echo "markets.json skipped"
+          # version.json: what the page polls (a few bytes) to learn whether anything changed.
+          v() { [ -f "_site/$1" ] && jq -r .generated_at "_site/$1" || echo ""; }
+          jq -n --arg feed "$(v feed.json)" --arg near "$(v near.json)" --arg ar "$(v ar.json)" '{feed: $feed, near: $near, ar: $ar}' > _site/version.json
+          cat _site/version.json
+
+      # Feeds that have failed for 3+ days: one open issue lists them, updated when the list changes and
+      # closed when they're all back. Checked about once an hour (runs in the first 5 minutes of the hour).
+      - name: Report feeds that are down
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(date -u +%M)" -lt 5 ] || exit 0
+          cut=$(date -u -d '3 days ago' +%FT%TZ)
+          down=$(jq -r --arg cut "$cut" '[.sources[] | select((.ok | not) and .failing_since != null and .failing_since < $cut) | "- **\(.name)** (\(.category)): \(.error // "error"), failing since \(.failing_since[:10])"] | join("\n")' _site/feed.json)
+          title="Feeds down for 3+ days"
+          num=$(gh issue list --state open --search "\"$title\" in:title" --json number -q '.[0].number' || echo "")
+          body=$(printf 'These sources in sources.json have failed for more than 3 days. Fix or replace them (for example through a Google News site: search); this issue closes itself when they are all back.\n\n%s\n' "$down")
+          if [ -n "$down" ] && [ -z "$num" ]; then
+            gh issue create --title "$title" --body "$body" || echo "couldn't open the issue"
+          elif [ -n "$down" ] && [ "$(gh issue view "$num" --json body -q .body)" != "$body" ]; then
+            gh issue edit "$num" --body "$body" || echo "couldn't update the issue"
+          elif [ -z "$down" ] && [ -n "$num" ]; then
+            gh issue close "$num" --comment "All feeds are back." || echo "couldn't close the issue"
+          fi
+
+      # Browsers may reuse app.js and style.css for 10 minutes, so right after a release a page could mix
+      # new HTML with old scripts. Tag both addresses with the commit so each release loads its own files.
+      - name: Assemble site
+        run: |
+          cp -r index.html app.js style.css fonts icons manifest.webmanifest sw.js og-image.png _site/
+          v="${GITHUB_SHA::7}"
+          sed -i "s|src=\"app.js\"|src=\"app.js?v=$v\"|; s|href=\"style.css\"|href=\"style.css?v=$v\"|" _site/index.html
+          grep -q "app.js?v=$v" _site/index.html && grep -q "style.css?v=$v" _site/index.html
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  # GitHub disables scheduled workflows after 60 days without repository
+  # activity. A tiny commit every ~45 quiet days keeps the schedule alive.
+  heartbeat:
+    needs: deploy
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the only job that commits
+    steps:
+      - uses: actions/checkout@v5
+      - name: Commit heartbeat if repo has been quiet
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 45 * 86400 )) ]; then
+            date -u +%FT%TZ > .github/heartbeat
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .github/heartbeat
+            git commit -m "chore: keep scheduled feed updates alive"
+            git push
+          fi
